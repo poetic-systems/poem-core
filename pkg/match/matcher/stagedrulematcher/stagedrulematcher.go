@@ -382,66 +382,82 @@ func (m *Matcher) Match(calc, comp *match.HashedDemographics) (*match.MatchResul
 		}
 	}
 
-	// 2. Determine which stages matched, failed, or are unknown
+	// 2. Determine which stages matched, failed, or are unknown.
+	//
+	// Stages() is sorted so that a stage's Requires are resolved before the
+	// stage itself. Gate on the resolved status of each requirement, not on
+	// its raw rule outcome: a requirement that was only potentially matched,
+	// or that was never examined at all (no hash for it in calc, or no hash
+	// for it in comp, so section 1 never marked it known), must not be
+	// treated as satisfied. An unknown requirement leaves the dependent
+	// stage undecided (potential at most), never confirmed.
+	const (
+		stageUnknown = iota
+		stageConfirmedMatched
+		stagePotential
+		stageConfirmedFailed
+	)
+	resolved := make(map[string]int)
 	confirmedMatchedStages := make(map[string]bool)
 	confirmedFailedStages := make(map[string]bool)
 	potentialMatchStages := make(map[string]bool)
 
 	for _, stage := range m.MatchingRules.Stages() {
-		hasMatchedRule := false
-		hasKnownRule := false // true if the rule is matched OR failed
+		hasKnownRule := knownStages[stage.Name] // true if a rule matched OR failed
+		hasMatchedRule := hasKnownRule && (matchedStages[stage.Name] || blockingMatchedStages[stage.Name])
 
-		if knownStages[stage.Name] {
-			hasKnownRule = true
-			if matchedStages[stage.Name] || blockingMatchedStages[stage.Name] {
-				hasMatchedRule = true
-			}
-		}
-
-		allRequiresMatched := true
-		allRequiresPotential := true
+		allRequiresConfirmed := true
+		anyRequiresFailed := false
 		for _, reqName := range stage.Requires {
-			if knownStages[reqName] {
-				if !matchedStages[reqName] {
-					allRequiresMatched = false
-				}
-				if !(matchedStages[reqName] || blockingMatchedStages[reqName]) {
-					allRequiresPotential = false
-				}
+			switch resolved[reqName] {
+			case stageConfirmedMatched:
+				// requirement satisfied
+			case stagePotential:
+				allRequiresConfirmed = false
+			case stageConfirmedFailed:
+				allRequiresConfirmed = false
+				anyRequiresFailed = true
+			default: // stageUnknown, including a requirement not yet resolved
+				// Not examined / not matched: the gate is undecided,
+				// not waived.
+				allRequiresConfirmed = false
 			}
 		}
 
-		confirmed := false
-		if hasKnownRule {
-			if constraintViolatedStages[stage.Name] {
-				stagedetail[stage.Name] = false
-				confirmedFailedStages[stage.Name] = true
-				confirmed = true
-			} else if hasMatchedRule && allRequiresMatched {
-				if matchedStages[stage.Name] {
-					// A stage fully matches if:
-					// 1. At least one of its rules matched (and it wasn't a blocking match)
-					// 2. All its required stages matched
-					confirmedMatchedStages[stage.Name] = true
-					stagedetail[stage.Name] = true
-				} else {
-					potentialMatchStages[stage.Name] = true
-				}
-				confirmed = true
-			} else if !hasMatchedRule || !allRequiresPotential {
-				// A stage fully fails if:
-				// 1. it is known and didn't have a match
-				// 2. one of its required stages failed (all it's required stages are known, but not all of them matched)
-				stagedetail[stage.Name] = false
-				confirmedFailedStages[stage.Name] = true
-				confirmed = true
-			}
+		resolution := stageUnknown
+		switch {
+		case !hasKnownRule:
+			// Never examined against comp. Leave unresolved and
+			// record no stagedetail entry.
+		case constraintViolatedStages[stage.Name]:
+			resolution = stageConfirmedFailed
+		case hasMatchedRule && anyRequiresFailed:
+			// Own rule matched, but a required stage definitively failed.
+			resolution = stageConfirmedFailed
+		case hasMatchedRule && allRequiresConfirmed && matchedStages[stage.Name]:
+			// A stage fully matches if:
+			// 1. At least one of its rules matched (and it wasn't a blocking match)
+			// 2. All its required stages are confirmed matched
+			resolution = stageConfirmedMatched
+		case hasMatchedRule:
+			// Blocking-only match, or a required stage is only
+			// potential or unknown: undecided, not confirmed.
+			resolution = stagePotential
+		default: // hasKnownRule && !hasMatchedRule
+			// Known and no rule matched.
+			resolution = stageConfirmedFailed
 		}
 
-		if !confirmed {
-			if hasMatchedRule {
-				potentialMatchStages[stage.Name] = true
-			}
+		resolved[stage.Name] = resolution
+		switch resolution {
+		case stageConfirmedMatched:
+			confirmedMatchedStages[stage.Name] = true
+			stagedetail[stage.Name] = true
+		case stagePotential:
+			potentialMatchStages[stage.Name] = true
+		case stageConfirmedFailed:
+			confirmedFailedStages[stage.Name] = true
+			stagedetail[stage.Name] = false
 		}
 	}
 
@@ -449,6 +465,9 @@ func (m *Matcher) Match(calc, comp *match.HashedDemographics) (*match.MatchResul
 	matched := false
 	potential := len(confirmedFailedStages) == 0 && (len(confirmedMatchedStages) > 0 || len(potentialMatchStages) > 0)
 
+	// A terminal stage can only be confirmed matched when every stage it
+	// (transitively) requires was itself confirmed matched; an unexamined
+	// or merely potential requirement leaves it potential, not matched.
 	for _, stage := range m.MatchingRules.Stages() {
 		if m.MatchingRules.IsTerminal(stage.Name) {
 			if confirmedMatchedStages[stage.Name] {

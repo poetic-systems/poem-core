@@ -1443,3 +1443,195 @@ func TestHashDemographicsWithDemographicAltFilter(t *testing.T) {
 		}
 	})
 }
+
+// A required stage that is unknown — because neither, or only one of the
+// two sides supplied hashes for it, so section 1 of Match never marked it
+// known — must not vacuously satisfy Requires. The dependent stage is
+// potential, not confirmed, and a terminal dependent must not match.
+func TestMatchRequiresUnknownBlocksConfirmation(t *testing.T) {
+	lower, _ := normalization.New("lowercase")
+	noop, _ := hashing.New("Noop")
+
+	mr, err := matchingrules.New([]matchingrules.Stage{
+		{
+			Name: "household",
+			Rules: rules.RuleSet{
+				Normalizations: &normalization.NormalizationSequence{Seq: []normalization.Normalization{lower}},
+				Rules: []rules.Rule{
+					{Label: "household_rule", Components: []rules.RuleDemographic{
+						{Label: "household", Keys: []string{"household"}},
+					}},
+				},
+			},
+			Requires: []string{},
+		},
+		{
+			Name: "individual",
+			Rules: rules.RuleSet{
+				Normalizations: &normalization.NormalizationSequence{Seq: []normalization.Normalization{lower}},
+				Rules: []rules.Rule{
+					{Label: "individual_rule", Components: []rules.RuleDemographic{
+						{Label: "given", Keys: []string{"given"}},
+						{Label: "birthDate", Keys: []string{"birthDate"}},
+					}},
+				},
+			},
+			Requires: []string{"household"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Unable to instantiate matching rules: %s", err)
+	}
+
+	matcher, _ := stagedrulematcher.New(mr, false, noop.HashFunc, []byte{}, plaintextmatcher.PlaintextHashToString)
+
+	individual := map[string]string{"given": "John", "birthDate": "1980-01-01"}
+	withHousehold := func(h string) map[string]string {
+		raw := map[string]string{}
+		for k, v := range individual {
+			raw[k] = v
+		}
+		raw["household"] = h
+		return raw
+	}
+
+	testcases := []struct {
+		Name       string
+		Calc, Comp map[string]string
+		Matched    bool
+		Potential  bool
+		Individual *bool // expected Stages["individual"], nil if entry must be absent
+		Household  *bool
+	}{
+		{
+			Name:      "household absent on both sides",
+			Calc:      individual,
+			Comp:      individual,
+			Potential: true,
+		},
+		{
+			Name:      "household present only in comp",
+			Calc:      individual,
+			Comp:      withHousehold("H1"),
+			Potential: true,
+		},
+		{
+			Name:      "household present only in calc",
+			Calc:      withHousehold("H1"),
+			Comp:      individual,
+			Potential: true,
+		},
+		{
+			Name:       "household examined and mismatched",
+			Calc:       withHousehold("H1"),
+			Comp:       withHousehold("H2"),
+			Household:  ptr(false),
+			Individual: ptr(false),
+		},
+		{
+			Name:       "household and individual matched",
+			Calc:       withHousehold("H1"),
+			Comp:       withHousehold("H1"),
+			Matched:    true,
+			Household:  ptr(true),
+			Individual: ptr(true),
+		},
+	}
+
+	for _, tc := range testcases {
+		t.Run(tc.Name, func(t *testing.T) {
+			hashedCalc, _, err := matcher.HashDemographics(&match.Demographics{Raw: tc.Calc})
+			if err != nil {
+				t.Fatalf("HashDemographics(calc): %v", err)
+			}
+			hashedComp, _, err := matcher.HashDemographics(&match.Demographics{Raw: tc.Comp})
+			if err != nil {
+				t.Fatalf("HashDemographics(comp): %v", err)
+			}
+
+			result, err := matcher.Match(hashedCalc, hashedComp)
+			if err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+			if result.Matched != tc.Matched {
+				t.Errorf("Matched = %v, want %v: %v", result.Matched, tc.Matched, result)
+			}
+			if result.Potential != tc.Potential {
+				t.Errorf("Potential = %v, want %v: %v", result.Potential, tc.Potential, result)
+			}
+			checkStage(t, "individual", result.Stages, tc.Individual)
+			checkStage(t, "household", result.Stages, tc.Household)
+		})
+	}
+}
+
+func ptr(b bool) *bool { return &b }
+
+func checkStage(t *testing.T, name string, stages map[string]bool, want *bool) {
+	t.Helper()
+	got, ok := stages[name]
+	if want == nil {
+		if ok {
+			t.Errorf("Stages[%q] = %v, want absent: %v", name, got, stages)
+		}
+		return
+	}
+	if !ok || got != *want {
+		t.Errorf("Stages[%q] = %v (present=%v), want %v: %v", name, got, ok, *want, stages)
+	}
+}
+
+// The Requires gate must propagate transitively: if base is unknown, a
+// dependent middle stage is only potential, so the terminal stage that
+// requires middle must not be confirmed either.
+func TestMatchRequiresUnknownPropagatesTransitively(t *testing.T) {
+	lower, _ := normalization.New("lowercase")
+	noop, _ := hashing.New("Noop")
+
+	single := func(label, key string) rules.RuleSet {
+		return rules.RuleSet{
+			Normalizations: &normalization.NormalizationSequence{Seq: []normalization.Normalization{lower}},
+			Rules: []rules.Rule{
+				{Label: label, Components: []rules.RuleDemographic{
+					{Label: key, Keys: []string{key}},
+				}},
+			},
+		}
+	}
+
+	mr, err := matchingrules.New([]matchingrules.Stage{
+		{Name: "base", Rules: single("base_rule", "given"), Requires: []string{}},
+		{Name: "middle", Rules: single("middle_rule", "family"), Requires: []string{"base"}},
+		{Name: "terminal", Rules: single("terminal_rule", "birthDate"), Requires: []string{"middle"}},
+	})
+	if err != nil {
+		t.Fatalf("Unable to instantiate matching rules: %s", err)
+	}
+
+	matcher, _ := stagedrulematcher.New(mr, false, noop.HashFunc, []byte{}, plaintextmatcher.PlaintextHashToString)
+
+	hashedCalc, _, _ := matcher.HashDemographics(&match.Demographics{Raw: map[string]string{
+		"given": "John", "family": "Doe", "birthDate": "1980-01-01",
+	}})
+	// comp supplies family and birthDate but no given: base is unknown.
+	hashedComp, _, _ := matcher.HashDemographics(&match.Demographics{Raw: map[string]string{
+		"family": "Doe", "birthDate": "1980-01-01",
+	}})
+
+	result, err := matcher.Match(hashedCalc, hashedComp)
+	if err != nil {
+		t.Fatalf("Unexpected error: %v", err)
+	}
+	if result.Matched {
+		t.Errorf("Expected Matched=false with base unexamined, got %v", result)
+	}
+	if !result.Potential {
+		t.Errorf("Expected Potential=true, got %v", result)
+	}
+	if v, ok := result.Stages["terminal"]; ok && v {
+		t.Errorf("Expected terminal not confirmed, got Stages: %v", result.Stages)
+	}
+	if v, ok := result.Stages["middle"]; ok && v {
+		t.Errorf("Expected middle not confirmed, got Stages: %v", result.Stages)
+	}
+}
