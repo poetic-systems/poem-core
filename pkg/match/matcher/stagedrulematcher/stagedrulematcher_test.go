@@ -1635,3 +1635,55 @@ func TestMatchRequiresUnknownPropagatesTransitively(t *testing.T) {
 		t.Errorf("Expected middle not confirmed, got Stages: %v", result.Stages)
 	}
 }
+
+func TestPrefixKeys(t *testing.T) {
+	mr, err := matchingrules.New([]matchingrules.Stage{{
+		Name: "phone",
+		Rules: rules.RuleSet{
+			Rules: []rules.Rule{
+				{Label: "phone", Components: []rules.RuleDemographic{
+					{Label: "phone", Keys: []string{"phone*"}},
+				}},
+			},
+		},
+		Requires: []string{},
+	}})
+	if err != nil {
+		t.Fatalf("matchingrules.New: %s", err)
+	}
+	noop, err := hashing.New("Noop")
+	if err != nil {
+		t.Fatalf("Noop hashing: %s", err)
+	}
+	m, err := stagedrulematcher.New(mr, false, noop.HashFunc, []byte{}, plaintextmatcher.PlaintextHashToString)
+	if err != nil {
+		t.Fatalf("stagedrulematcher.New: %s", err)
+	}
+
+	hash := func(raw map[string]string) *match.HashedDemographics {
+		hd, herr, err := m.HashDemographics(&match.Demographics{Raw: raw})
+		if err != nil || herr != nil {
+			t.Fatalf("HashDemographics: %v %v", err, herr)
+		}
+		return hd
+	}
+	// The second phone of one side is the twelfth key of the other; no key list names either.
+	a := hash(map[string]string{"phone": "111", "phone2": "222"})
+	b := &match.Demographics{Raw: map[string]string{"phone12": "222", "phoneType": "mobile"}}
+	got, err := match.Match(b, &match.HashedDemographics{Hashes: a.Hashes, Matcher: m})
+	if err != nil {
+		t.Fatalf("Match: %s", err)
+	}
+	if !got.Matched {
+		t.Errorf("expected prefix keys to match across numbered keys: %v", got)
+	}
+	// Prefix keys read every key with the prefix, and nothing else.
+	none := &match.Demographics{Raw: map[string]string{"fax": "222"}}
+	got, err = match.Match(none, &match.HashedDemographics{Hashes: a.Hashes, Matcher: m})
+	if err != nil {
+		t.Fatalf("Match: %s", err)
+	}
+	if got.Matched {
+		t.Errorf("unrelated key must not match: %v", got)
+	}
+}

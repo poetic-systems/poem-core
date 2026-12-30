@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strings"
 
 	"github.com/poetic-systems/poem-core/pkg/demographicaltfilter"
 	"github.com/poetic-systems/poem-core/pkg/demographicalts"
@@ -13,6 +14,30 @@ import (
 	"github.com/poetic-systems/poem-core/pkg/match/matchingrules"
 	"github.com/poetic-systems/poem-core/pkg/normalization"
 )
+
+// expandKeys resolves RuleDemographic keys against the raw demographics. A key ending in "*" is a
+// prefix: it stands for every raw key that starts with the text before the "*", in sorted order, so
+// a rule can read an unbounded set of numbered keys such as "phone", "phone2", "phone3". Other keys
+// are returned as written.
+func expandKeys(keys []string, raw map[string]string) []string {
+	var out []string
+	for _, k := range keys {
+		prefix, ok := strings.CutSuffix(k, "*")
+		if !ok {
+			out = append(out, k)
+			continue
+		}
+		matched := make([]string, 0)
+		for rk := range raw {
+			if strings.HasPrefix(rk, prefix) {
+				matched = append(matched, rk)
+			}
+		}
+		slices.Sort(matched)
+		out = append(out, matched...)
+	}
+	return out
+}
 
 // Matcher is a match.Matcher with the various fields that used to be in HashedDemographics
 // to try to make the Match algorithm sufficiently general. It implements a matcher that checks
@@ -86,7 +111,7 @@ func (m *Matcher) HashStages(raw *match.Demographics, stageNames []string) (*mat
 		for _, rd := range flatrule.Components {
 			var alts []demographicalts.DemographicAlternative
 
-			for _, demokey := range rd.Keys {
+			for _, demokey := range expandKeys(rd.Keys, raw.Raw) {
 				v, ok := raw.Raw[demokey]
 				if ok && len(v) > 0 {
 					normv := v
