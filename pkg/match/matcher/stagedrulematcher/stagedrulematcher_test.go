@@ -1667,17 +1667,17 @@ func TestPrefixKeys(t *testing.T) {
 		}
 		return hd
 	}
-	// The second phone of one side is the twelfth key of the other; no key list names either.
-	a := hash(map[string]string{"phone": "111", "phone2": "222"})
-	b := &match.Demographics{Raw: map[string]string{"phone12": "222", "phoneType": "mobile"}}
+	// The second phone of one side is the twelfth key of the other; no key list names either. phoneType is not in the family.
+	a := hash(map[string]string{"phone": "111", "phone.2": "222"})
+	b := &match.Demographics{Raw: map[string]string{"phone.12": "222", "phoneType": "mobile"}}
 	got, err := match.Match(b, &match.HashedDemographics{Hashes: a.Hashes, Matcher: m})
 	if err != nil {
 		t.Fatalf("Match: %s", err)
 	}
 	if !got.Matched {
-		t.Errorf("expected prefix keys to match across numbered keys: %v", got)
+		t.Errorf("expected a numbered family to match across numbered keys: %v", got)
 	}
-	// Prefix keys read every key with the prefix, and nothing else.
+	// A family reads "phone" and "phone.N" only, never other keys.
 	none := &match.Demographics{Raw: map[string]string{"fax": "222"}}
 	got, err = match.Match(none, &match.HashedDemographics{Hashes: a.Hashes, Matcher: m})
 	if err != nil {

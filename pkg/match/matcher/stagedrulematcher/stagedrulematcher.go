@@ -1,10 +1,12 @@
 package stagedrulematcher
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"math"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/poetic-systems/poem-core/pkg/demographicaltfilter"
@@ -15,26 +17,39 @@ import (
 	"github.com/poetic-systems/poem-core/pkg/normalization"
 )
 
-// expandKeys resolves RuleDemographic keys against the raw demographics. A key ending in "*" is a
-// prefix: it stands for every raw key that starts with the text before the "*", in sorted order, so
-// a rule can read an unbounded set of numbered keys such as "phone", "phone2", "phone3". Other keys
-// are returned as written.
+// expandKeys resolves RuleDemographic keys against the raw demographics. A key ending in "*" names a
+// numbered family: "phone*" stands for the raw key "phone" and every "phone.N" (N all digits), in
+// numeric order, so a rule can read an unbounded set of values without listing them. Sources number
+// repeated values this way; "phoneType" is not part of the family. Other keys are returned as written.
 func expandKeys(keys []string, raw map[string]string) []string {
 	var out []string
 	for _, k := range keys {
-		prefix, ok := strings.CutSuffix(k, "*")
+		base, ok := strings.CutSuffix(k, "*")
 		if !ok {
 			out = append(out, k)
 			continue
 		}
-		matched := make([]string, 0)
+		if _, has := raw[base]; has {
+			out = append(out, base)
+		}
+		type numbered struct {
+			key string
+			n   int
+		}
+		var nums []numbered
 		for rk := range raw {
-			if strings.HasPrefix(rk, prefix) {
-				matched = append(matched, rk)
+			digits, found := strings.CutPrefix(rk, base+".")
+			if !found {
+				continue
+			}
+			if n, err := strconv.Atoi(digits); err == nil && n >= 0 && digits[0] != '+' && digits[0] != '-' {
+				nums = append(nums, numbered{rk, n})
 			}
 		}
-		slices.Sort(matched)
-		out = append(out, matched...)
+		slices.SortFunc(nums, func(x, y numbered) int { return cmp.Or(cmp.Compare(x.n, y.n), cmp.Compare(x.key, y.key)) })
+		for _, e := range nums {
+			out = append(out, e.key)
+		}
 	}
 	return out
 }
