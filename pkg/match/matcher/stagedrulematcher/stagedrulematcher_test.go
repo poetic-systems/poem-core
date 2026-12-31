@@ -2,6 +2,7 @@ package stagedrulematcher_test
 
 import (
 	"errors"
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -845,6 +846,131 @@ func TestMatchConstraints(t *testing.T) {
 		}
 		if !result.Matched {
 			t.Errorf("Expected match (constraint should not trigger if missing in calc), got %v", result)
+		}
+	})
+}
+
+// An equal constraint must never add to a result: it can veto a stage, but a
+// stage is only satisfied, or even examined, through its Rules. (#61)
+func TestMatchSatisfiedConstraintIsNeutral(t *testing.T) {
+	lower, _ := normalization.New("lowercase")
+	noop, _ := hashing.New("Noop")
+
+	rule := func(keys ...string) rules.Rule {
+		r := rules.Rule{Label: strings.Join(keys, "-")}
+		for _, k := range keys {
+			r.Components = append(r.Components, rules.RuleDemographic{Label: k, Keys: []string{k}})
+		}
+		return r
+	}
+	ruleset := func(rs, cs []rules.Rule) rules.RuleSet {
+		return rules.RuleSet{
+			Normalizations: &normalization.NormalizationSequence{Seq: []normalization.Normalization{lower}},
+			Rules:          rs,
+			Constraints:    cs,
+		}
+	}
+	suffix := func(label string) []rules.Rule {
+		return []rules.Rule{{Label: label, Components: rule("suffix").Components}}
+	}
+	mr, err := matchingrules.New([]matchingrules.Stage{
+		{Name: "standalone", Rules: ruleset([]rules.Rule{rule("given", "ssn")}, suffix("standalone_suffix")), Requires: []string{}},
+		{Name: "household", Rules: ruleset([]rules.Rule{rule("phone")}, nil), Requires: []string{}},
+		{Name: "individual", Rules: ruleset([]rules.Rule{rule("given", "birthDate")}, suffix("individual_suffix")), Requires: []string{"household"}},
+	})
+	if err != nil {
+		t.Fatalf("Unable to instantiate matching rules: %s", err)
+	}
+	matcher, err := stagedrulematcher.New(mr, false, noop.HashFunc, []byte{}, plaintextmatcher.PlaintextHashToString)
+	if err != nil {
+		t.Fatalf("Unable to instantiate matcher: %s", err)
+	}
+
+	decide := func(t *testing.T, a, b map[string]string, suffixA, suffixB string) *match.MatchResult {
+		t.Helper()
+		hash := func(raw map[string]string, suffix string) *match.HashedDemographics {
+			raw = maps.Clone(raw)
+			if suffix != "" {
+				raw["suffix"] = suffix
+			}
+			h, softErr, err := matcher.HashDemographics(&match.Demographics{Raw: raw})
+			if err != nil || softErr != nil {
+				t.Fatalf("Unexpected hashing error: %v, %v", err, softErr)
+			}
+			return h
+		}
+		result, err := matcher.Match(hash(a, suffixA), hash(b, suffixB))
+		if err != nil {
+			t.Fatalf("Unexpected error: %s", err)
+		}
+		return result
+	}
+
+	testcases := []struct {
+		Name               string
+		A, B               map[string]string
+		Matched, Potential bool
+	}{
+		{
+			Name: "nothing else to compare",
+			A:    map[string]string{},
+			B:    map[string]string{},
+		},
+		{
+			Name: "every other field differs",
+			A:    map[string]string{"given": "Robert", "birthDate": "1950-01-02", "phone": "1", "ssn": "1111"},
+			B:    map[string]string{"given": "Walter", "birthDate": "1988-09-10", "phone": "2", "ssn": "2222"},
+		},
+		{
+			Name:      "only the household is known",
+			A:         map[string]string{"phone": "1"},
+			B:         map[string]string{"phone": "1"},
+			Potential: true,
+		},
+		{
+			Name: "same household, different person",
+			A:    map[string]string{"given": "Robert", "birthDate": "1950-01-02", "phone": "1"},
+			B:    map[string]string{"given": "Walter", "birthDate": "1988-09-10", "phone": "1"},
+		},
+		{
+			Name:    "standalone rule matches",
+			A:       map[string]string{"given": "Robert", "ssn": "1111"},
+			B:       map[string]string{"given": "Robert", "ssn": "1111"},
+			Matched: true,
+		},
+		{
+			Name:    "household and individual match",
+			A:       map[string]string{"given": "Robert", "birthDate": "1950-01-02", "phone": "1"},
+			B:       map[string]string{"given": "Robert", "birthDate": "1950-01-02", "phone": "1"},
+			Matched: true,
+		},
+	}
+	for _, tc := range testcases {
+		t.Run(tc.Name, func(t *testing.T) {
+			for _, sfx := range []struct{ Name, A, B string }{
+				{"no suffix", "", ""},
+				{"equal suffix", "Jr", "Jr"},
+				{"suffix on one side", "Jr", ""},
+			} {
+				got := decide(t, tc.A, tc.B, sfx.A, sfx.B)
+				if got.Matched != tc.Matched || got.Potential != tc.Potential {
+					t.Errorf("%s: got matched=%v potential=%v, want matched=%v potential=%v",
+						sfx.Name, got.Matched, got.Potential, tc.Matched, tc.Potential)
+				}
+			}
+			if got := decide(t, tc.A, tc.B, "Jr", "Sr"); got.Matched || got.Potential {
+				t.Errorf("differing suffix: got matched=%v potential=%v, want neither", got.Matched, got.Potential)
+			}
+		})
+	}
+
+	t.Run("still reported as satisfied", func(t *testing.T) {
+		got := decide(t, map[string]string{}, map[string]string{}, "Jr", "Jr")
+		if !got.Constraints["standalone_suffix%suffix"] || !got.Constraints["individual_suffix%suffix"] {
+			t.Errorf("Expected both satisfied constraints in Constraints, got %v", got.Constraints)
+		}
+		if len(got.Stages) != 0 {
+			t.Errorf("Expected no stage outcome from a constraint alone, got %v", got.Stages)
 		}
 	})
 }

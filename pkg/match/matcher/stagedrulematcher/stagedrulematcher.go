@@ -388,19 +388,23 @@ func (m *Matcher) Match(calc, comp *match.HashedDemographics) (*match.MatchResul
 			// match so far but could have a confirmed match.
 			if partialmatched {
 				matchedInComp = true
+				ruledetail[p.Label] = true
+				if m.HashLabels {
+					ruledetail[labelhash] = true
+				}
+				if p.IsConstraint {
+					// A constraint can only veto its stage. Satisfying one says
+					// nothing about whether any of the stage's rules matched, or
+					// were even examined.
+					constraintdetail[labelhash] = true
+					continue
+				}
 				if p.BlockingAlt {
 					blockingMatchedStages[p.Stage] = true
 				} else {
 					matchedStages[p.Stage] = true
 				}
 				knownStages[p.Stage] = true
-				ruledetail[p.Label] = true
-				if m.HashLabels {
-					ruledetail[labelhash] = true
-				}
-				if p.IsConstraint {
-					constraintdetail[labelhash] = true
-				}
 			}
 		}
 
