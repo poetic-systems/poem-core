@@ -134,10 +134,10 @@ func (m *Matcher) HashStages(raw *match.Demographics, stageNames []string) (*mat
 						var norm = normalization.Normalization(rd.Normalizations)
 						with, ok := norm.(normalization.ContextualNormalization)
 						if ok {
-							norm = with.WithContext(func(s string) (string, bool) {
+							norm = with.WithContext(normalization.AddressPartsContext(demokey, func(s string) (string, bool) {
 								v, ok := raw.Raw[s]
 								return v, ok
-							})
+							}))
 						}
 						var err error
 						normv, err = norm.Apply(v)
