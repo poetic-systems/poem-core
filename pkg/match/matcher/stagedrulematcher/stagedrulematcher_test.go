@@ -19,6 +19,8 @@ import (
 	"github.com/poetic-systems/poem-core/pkg/match/matcher/stagedrulematcher"
 	"github.com/poetic-systems/poem-core/pkg/match/matchingrules"
 	"github.com/poetic-systems/poem-core/pkg/normalization"
+	"github.com/poetic-systems/poem-core/pkg/normalization/placeholder"
+	"github.com/poetic-systems/poem-core/pkg/normalization/placeholder/institutionaladdress"
 	"github.com/poetic-systems/poem-core/pkg/rules"
 )
 
@@ -1812,4 +1814,90 @@ func TestPrefixKeys(t *testing.T) {
 	if got.Matched {
 		t.Errorf("unrelated key must not match: %v", got)
 	}
+}
+
+// TestNumberedAddressReadsOwnParts checks that a numbered street line ("line.1") is read with its own
+// city, region and postal code ("city.1", "region.1", "postal.1"), never with the first address's.
+func TestNumberedAddressReadsOwnParts(t *testing.T) {
+	institutional := placeholder.New("institutionaladdress", []placeholder.PlaceholderCheck{
+		&institutionaladdress.Check{
+			CityKey:  normalization.AddressCityKey,
+			StateKey: normalization.AddressRegionKey,
+			ZipKey:   normalization.AddressPostalKey,
+		},
+	})
+	mr, err := matchingrules.New([]matchingrules.Stage{{
+		Name: "address",
+		Rules: rules.RuleSet{
+			Rules: []rules.Rule{
+				{Label: "address", Components: []rules.RuleDemographic{
+					{Label: "given", Keys: []string{"given"}},
+					{Label: "line", Keys: []string{"line*"},
+						Normalizations: &normalization.NormalizationSequence{Seq: []normalization.Normalization{institutional}}},
+				}},
+			},
+		},
+		Requires: []string{},
+	}})
+	if err != nil {
+		t.Fatalf("matchingrules.New: %s", err)
+	}
+	noop, err := hashing.New("Noop")
+	if err != nil {
+		t.Fatalf("Noop hashing: %s", err)
+	}
+	m, err := stagedrulematcher.New(mr, false, noop.HashFunc, []byte{}, plaintextmatcher.PlaintextHashToString)
+	if err != nil {
+		t.Fatalf("stagedrulematcher.New: %s", err)
+	}
+
+	// The institutional address is the README example of github.com/poetic-systems/institutionaladdress.
+	const jail = "GLEN RAY RD. BOX A"
+	left := map[string]string{"given": "Amara", "line": "12 Oak St", "city": "Springfield", "region": "IL", "postal": "62701"}
+	right := map[string]string{"given": "Amara", "line": "9 Elm Ave", "city": "Dayton", "region": "OH", "postal": "45402"}
+	jailFirst := map[string]string{"given": "Amara", "line": jail, "city": "ALDERSON", "region": "WV", "postal": "24910"}
+	withJail := func(base map[string]string) map[string]string {
+		r := maps.Clone(base)
+		r["line.1"], r["city.1"], r["region.1"], r["postal.1"] = jail, "ALDERSON", "WV", "24910"
+		return r
+	}
+	// A second address with no city of its own: it must not borrow the first address's.
+	jailNoCity := func(base map[string]string) map[string]string {
+		r := maps.Clone(base)
+		r["city"], r["region"], r["postal"] = "ALDERSON", "WV", "24910"
+		r["line.1"] = jail
+		return r
+	}
+	for _, tc := range []struct {
+		name        string
+		left, right map[string]string
+		want        bool
+	}{
+		{"institutional address first is a placeholder", jailFirst, jailFirst, false},
+		{"institutional address second is a placeholder", withJail(left), withJail(right), false},
+		{"second address without its own city is kept", jailNoCity(left), jailNoCity(right), true},
+		{"ordinary second address still matches", with(left, "line.1", "5 Pine Rd"), with(right, "line.1", "5 Pine Rd"), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hd, herr, err := m.HashDemographics(&match.Demographics{Raw: tc.left})
+			if err != nil || herr != nil {
+				t.Fatalf("HashDemographics: %v %v", err, herr)
+			}
+			got, err := match.Match(&match.Demographics{Raw: tc.right}, &match.HashedDemographics{Hashes: hd.Hashes, Matcher: m})
+			if err != nil {
+				t.Fatalf("Match: %s", err)
+			}
+			if got.Matched != tc.want {
+				t.Errorf("Matched = %t, want %t", got.Matched, tc.want)
+			}
+		})
+	}
+}
+
+func with(base map[string]string, kv ...string) map[string]string {
+	r := maps.Clone(base)
+	for i := 0; i+1 < len(kv); i += 2 {
+		r[kv[i]] = kv[i+1]
+	}
+	return r
 }
